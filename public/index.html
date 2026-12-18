@@ -51,8 +51,8 @@
       </div>
 
       <div class="controls-tip">
-        <span>📱 Mobile: Left Joystick + Right 4 Abilities</span>
-        <span>💻 PC: WASD + Keys 1 / 2 / 3 / 4</span>
+        <span>📱 Joystick + ⚔️ Strike + 4 Abilities</span>
+        <span>💻 WASD + F (Strike) + 1/2/3/4</span>
       </div>
     </div>
   </section>
@@ -92,7 +92,15 @@
         <div id="joyKnob" class="joy-knob"></div>
       </div>
 
-      <div id="abilitiesCluster" class="abilities-cluster"></div>
+      <div class="right-action-pad">
+        <button type="button" id="btnStrikeAttack" class="strike-btn" title="Sword/Energy Strike (F)">
+          <span class="ab-sweep" id="strikeSweep"></span>
+          <span class="strike-ico">⚔️</span>
+          <span class="strike-lbl">STRIKE</span>
+          <span class="ab-cd hidden" id="strikeCdText"></span>
+        </button>
+        <div id="abilitiesCluster" class="abilities-cluster"></div>
+      </div>
     </div>
   </section>
 

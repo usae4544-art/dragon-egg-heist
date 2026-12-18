@@ -17,8 +17,10 @@ import {
   computeStageStars,
   createDefaultSaveData,
   createMatchSession,
+  getObjectiveDirection,
   isPointInCover,
   isPointInVisionCone,
+  performMeleeStrike,
   stepGuardAi,
   tryActivateAbility,
   upgradeAbilityInSave,
@@ -130,4 +132,32 @@ test('stealth bush check, obstacle clamping, and 3-star scoring work accurately'
   assert.ok(clamped.x < 15 && clamped.z > -15);
   assert.equal(computeStageStars(3, 3, 0, 45), 3);
   assert.equal(computeStageStars(0, 3, 2, 45), 0);
+});
+
+test('melee strike stuns nearby guards, awards bonus coins, and compass tracks Egg vs Portal', () => {
+  const lvl = LEVELS[0];
+  const session = createMatchSession(lvl, createDefaultSaveData(), HEROES[0]);
+  const g = session.guards[0];
+  g.x = session.player.x + 1.5;
+  g.z = session.player.z;
+  g.alertState = 'CHASE';
+
+  const strike = performMeleeStrike(session, lvl);
+  assert.equal(strike.hit, true);
+  assert.equal(strike.stunnedCount, 1);
+  assert.ok(g.stunTimer > 2);
+  assert.equal(g.alertState, 'PATROL');
+  assert.equal(session.coinsEarned, 10);
+
+  // Stunned guard stays stopped
+  const gx = g.x;
+  stepGuardAi(g, session, lvl, 0.5);
+  assert.equal(g.x, gx);
+
+  // Compass points to nearest EGG before carrying, then PORTAL after carrying
+  const dirEgg = getObjectiveDirection(session, lvl);
+  assert.equal(dirEgg.targetType, 'EGG');
+  session.player.carryingEggIdx = 0;
+  const dirPortal = getObjectiveDirection(session, lvl);
+  assert.equal(dirPortal.targetType, 'PORTAL');
 });

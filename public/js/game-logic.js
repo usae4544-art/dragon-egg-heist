@@ -1,4 +1,4 @@
-import { ABILITIES, ABILITY_IDS } from './game-config.js';
+import { ABILITIES, ABILITY_IDS, STRIKE_SPEC } from './game-config.js';
 
 export function createDefaultSaveData() {
   return {
@@ -153,6 +153,7 @@ export function createMatchSession(level, saveData, heroDef) {
       shieldTimer: 0,
     },
     cooldowns,
+    strikeCooldown: 0,
     abilityLevels: { ...(saveData?.abilityLevels || { cloak: 1, dash: 1, frost: 1, shield: 1 }) },
     eggs: level.eggs.map((e, idx) => ({
       id: idx,
@@ -187,6 +188,7 @@ export function createMatchSession(level, saveData, heroDef) {
         waypoints: g.waypoints,
         wpIdx: 1 % g.waypoints.length,
         frozenTimer: 0,
+        stunTimer: 0,
         alertState: 'PATROL', // 'PATROL' | 'SUSPICIOUS' | 'CHASE'
         alertMeter: 0,
         chaseTargetX: start.x,
@@ -266,11 +268,83 @@ export function tryActivateAbility(session, abilityId) {
   return { used: false, reason: 'Unknown ability' };
 }
 
+export function performMeleeStrike(session, level) {
+  if (!session || session.status !== 'PLAYING') {
+    return { hit: false, stunnedCount: 0, reason: 'Inactive' };
+  }
+  if ((session.strikeCooldown || 0) > 0.05) {
+    return { hit: false, stunnedCount: 0, reason: 'Recovering' };
+  }
+
+  session.strikeCooldown = STRIKE_SPEC.cooldown;
+  const p = session.player;
+  let stunnedCount = 0;
+
+  for (const g of session.guards) {
+    if (isPointInCircle(g.x, g.z, p.x, p.z, STRIKE_SPEC.range)) {
+      const dx = g.x - p.x;
+      const dz = g.z - p.z;
+      const d = Math.max(Math.hypot(dx, dz), 0.05);
+      const pushDist = g.kind === 'boss' ? STRIKE_SPEC.knockback * 0.55 : STRIKE_SPEC.knockback;
+      const pushed = clampAndResolveObstacles(
+        { x: g.x + (dx / d) * pushDist, z: g.z + (dz / d) * pushDist },
+        g.kind === 'boss' ? 1.0 : 0.65,
+        level.arenaRadius,
+        level.pillars
+      );
+      g.x = pushed.x;
+      g.z = pushed.z;
+      g.stunTimer = Math.max(g.stunTimer || 0, g.kind === 'boss' ? STRIKE_SPEC.stunDuration * 0.6 : STRIKE_SPEC.stunDuration);
+      g.alertState = 'PATROL';
+      g.alertMeter = 0;
+      stunnedCount += 1;
+    }
+  }
+
+  if (stunnedCount > 0) {
+    session.coinsEarned += stunnedCount * 10;
+  }
+  return { hit: stunnedCount > 0, stunnedCount, coinsBonus: stunnedCount * 10 };
+}
+
+export function getObjectiveDirection(session, level) {
+  if (!session || !level) return null;
+  const p = session.player;
+  if (p.carryingEggIdx !== null) {
+    return {
+      targetType: 'PORTAL',
+      angle: Math.atan2(level.portal.x - p.x, level.portal.z - p.z),
+      dist: Math.hypot(level.portal.x - p.x, level.portal.z - p.z),
+    };
+  }
+  let best = null;
+  let bestD = Infinity;
+  for (const egg of session.eggs) {
+    if (egg.state === 'NEST' || egg.state === 'DROPPED') {
+      const d = Math.hypot(egg.x - p.x, egg.z - p.z);
+      if (d < bestD) {
+        bestD = d;
+        best = egg;
+      }
+    }
+  }
+  if (!best) return null;
+  return {
+    targetType: 'EGG',
+    angle: Math.atan2(best.x - p.x, best.z - p.z),
+    dist: bestD,
+  };
+}
+
 export function stepGuardAi(guard, session, level, dt) {
   if (guard.attackCooldown > 0) guard.attackCooldown = Math.max(0, guard.attackCooldown - dt);
 
   if (guard.frozenTimer > 0) {
     guard.frozenTimer = Math.max(0, guard.frozenTimer - dt);
+    return { event: null };
+  }
+  if ((guard.stunTimer || 0) > 0) {
+    guard.stunTimer = Math.max(0, guard.stunTimer - dt);
     return { event: null };
   }
 

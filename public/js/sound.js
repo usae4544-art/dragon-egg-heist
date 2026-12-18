@@ -94,6 +94,16 @@ class SoundFx {
     this.tone(320, 0.2, 'sawtooth', 0.16, 220, 0);
     this.tone(220, 0.25, 'sawtooth', 0.16, 110, 0.18);
   }
+
+  playSlash() {
+    this.tone(540, 0.08, 'sawtooth', 0.14, 180, 0);
+    this.tone(860, 0.10, 'triangle', 0.11, 290, 0.04);
+  }
+
+  playStun() {
+    this.tone(240, 0.14, 'square', 0.16, 110, 0);
+    this.tone(680, 0.16, 'sine', 0.14, 920, 0.05);
+  }
 }
 
 export const soundFx = new SoundFx();

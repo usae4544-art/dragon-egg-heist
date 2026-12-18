@@ -1,11 +1,88 @@
 import * as THREE from '../vendor/three/build/three.module.js';
 import { FBXLoader } from '../vendor/three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
+import {
+  createGroundTexture,
+  createPortalRuneTexture,
+  createSkyDomeMesh,
+  createStonePillarTexture,
+} from './textures-procedural.js';
 
 let cachedSophiaPromise = null;
 const cachedGlbPromises = new Map();
 
-export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null) {
+export function applyLocomotionShader(material, meta, uniforms) {
+  const minY = Number(meta.minY ?? -0.95);
+  const height = Number(Math.max(meta.height ?? 1.9, 0.2));
+  const swapXZ = meta.swapXZ ? 1.0 : 0.0;
+  const keyTag = `loco_${swapXZ}_${minY.toFixed(2)}`;
+  material.customProgramCacheKey = () => keyTag;
+
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uRunPhase = uniforms.uRunPhase;
+    shader.uniforms.uMoveAmt = uniforms.uMoveAmt;
+    shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uMinY = { value: minY };
+    shader.uniforms.uHeight = { value: height };
+    shader.uniforms.uSwapXZ = { value: swapXZ };
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `
+      #include <common>
+      uniform float uRunPhase;
+      uniform float uMoveAmt;
+      uniform float uTime;
+      uniform float uMinY;
+      uniform float uHeight;
+      uniform float uSwapXZ;
+      `
+    );
+
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `
+      #include <begin_vertex>
+      {
+        float ny = clamp((transformed.y - uMinY) / uHeight, 0.0, 1.0);
+        float sideCoord = mix(transformed.x, transformed.z, uSwapXZ);
+        float absSide = abs(sideCoord);
+
+        // Strictly increasing smoothstep edges for full WebGL ES mobile compatibility
+        float seamLo = uHeight * 0.012;
+        float seamHi = uHeight * 0.048;
+        float sideSign = smoothstep(seamLo, seamHi, absSide) * sign(sideCoord);
+
+        // Leg stride deformation below waist (ny < 0.49)
+        float legW = 1.0 - smoothstep(0.18, 0.49, ny);
+        float legSwing = sin(uRunPhase) * sideSign * legW * uMoveAmt * (uHeight * 0.155);
+        float kneeLift = max(0.0, sin(uRunPhase) * sideSign) * legW * uMoveAmt * (uHeight * 0.055);
+
+        // Opposite arm swing (outer shoulders/arms between ny 0.42..0.86)
+        float armMask = smoothstep(uHeight * 0.11, uHeight * 0.21, absSide)
+          * smoothstep(0.42, 0.56, ny)
+          * (1.0 - smoothstep(0.72, 0.86, ny));
+        float armSwing = -sin(uRunPhase) * sideSign * armMask * uMoveAmt * (uHeight * 0.105);
+
+        // Forward sprint lean & playful stride bob + idle chest breath
+        float lean = smoothstep(0.45, 0.95, ny) * uMoveAmt * (uHeight * 0.065);
+        float breath = sin(uTime * 2.5) * smoothstep(0.50, 0.85, ny) * (uHeight * 0.008) * (1.0 - uMoveAmt * 0.5);
+        float deltaFwd = legSwing + armSwing + lean;
+
+        if (uSwapXZ > 0.5) {
+          transformed.x -= deltaFwd;
+        } else {
+          transformed.z += deltaFwd;
+        }
+        transformed.y += kneeLift + breath;
+      }
+      `
+    );
+  };
+  material.needsUpdate = true;
+}
+
+export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null, enableLocomotion = true) {
   const key = `${url}|${targetHeight}|${targetLength || ''}`;
   if (!cachedGlbPromises.has(key)) {
     const loader = new GLTFLoader();
@@ -24,7 +101,24 @@ export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null) 
           const scaledBox = new THREE.Box3().setFromObject(model);
           const center = scaledBox.getCenter(new THREE.Vector3());
           model.position.set(-center.x, -scaledBox.min.y, -center.z);
-          resolve(model);
+
+          // Record geometry bounds for locomotion shader alignment
+          let meta = { minY: -0.95, height: 1.9, swapXZ: false };
+          model.traverse((c) => {
+            if (c.isMesh && c.geometry) {
+              c.geometry.computeBoundingBox();
+              const gb = c.geometry.boundingBox;
+              const gx = gb.max.x - gb.min.x;
+              const gy = gb.max.y - gb.min.y;
+              const gz = gb.max.z - gb.min.z;
+              meta = {
+                minY: gb.min.y,
+                height: gy,
+                swapXZ: gz > gx * 1.45,
+              };
+            }
+          });
+          resolve({ model, meta });
         },
         undefined,
         (err) => {
@@ -36,8 +130,15 @@ export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null) 
     cachedGlbPromises.set(key, prom);
   }
 
-  return cachedGlbPromises.get(key).then((template) => {
+  return cachedGlbPromises.get(key).then(({ model: template, meta }) => {
     const cloned = template.clone(true);
+    const locoUniforms = {
+      uRunPhase: { value: 0 },
+      uMoveAmt: { value: 0 },
+      uTime: { value: 0 },
+    };
+    cloned.userData.locoUniforms = locoUniforms;
+
     cloned.traverse((child) => {
       if (child.isMesh) {
         child.castShadow = true;
@@ -50,6 +151,9 @@ export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null) 
           list.forEach((m) => {
             m.transparent = true;
             m.opacity = 1;
+            if (enableLocomotion) {
+              applyLocomotionShader(m, meta, locoUniforms);
+            }
           });
           child.material = mats;
         }
@@ -246,7 +350,35 @@ export function attachHeroAuras(heroGroup) {
   carryEgg.visible = false;
   heroGroup.add(carryEgg);
 
-  return { ring, ringMat, shieldDome, carryEgg };
+  // Direction Compass Chevron pointing at Egg or Escape Portal
+  const compassGrp = new THREE.Group();
+  const arrowTip = new THREE.Mesh(
+    new THREE.ConeGeometry(0.18, 0.42, 4),
+    new THREE.MeshBasicMaterial({ color: 0xfacc15 })
+  );
+  arrowTip.rotation.x = Math.PI / 2;
+  arrowTip.position.set(0, 0.14, 0.96);
+  compassGrp.add(arrowTip);
+  heroGroup.add(compassGrp);
+
+  // Crescent Sword/Energy Slash Wave VFX on Melee Strike
+  const slashMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0,
+  });
+  const slashWave = new THREE.Mesh(
+    new THREE.RingGeometry(1.1, 3.35, 28, 1, -Math.PI * 0.6, Math.PI * 1.2),
+    slashMat
+  );
+  slashWave.rotation.x = -Math.PI / 2;
+  slashWave.rotation.z = -Math.PI / 2;
+  slashWave.position.y = 0.72;
+  slashWave.visible = false;
+  heroGroup.add(slashWave);
+
+  return { ring, ringMat, shieldDome, carryEgg, compassGrp, arrowTip, slashWave, slashMat };
 }
 
 export function buildDragonGuard(guardCfg) {
@@ -340,6 +472,19 @@ export function buildDragonGuard(guardCfg) {
   iceCube.visible = false;
   root.add(iceCube);
 
+  // Spinning Stun Stars Halo (shown when Melee Strike stuns guard)
+  const stunRing = new THREE.Group();
+  stunRing.position.y = 2.18 * (guardCfg.kind === 'boss' ? 1.2 : 1.0);
+  const starMat = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
+  for (let s = 0; s < 3; s += 1) {
+    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), starMat);
+    const a = (s * Math.PI * 2) / 3;
+    star.position.set(Math.cos(a) * 0.5, 0, Math.sin(a) * 0.5);
+    stunRing.add(star);
+  }
+  stunRing.visible = false;
+  root.add(stunRing);
+
   // Floor Vision Cone aligned along local +Z
   const halfRad = ((guardCfg.visionFovDeg * Math.PI) / 180) * 0.5;
   const coneGeo = new THREE.CircleGeometry(
@@ -356,23 +501,23 @@ export function buildDragonGuard(guardCfg) {
     depthWrite: false,
   });
   const visionCone = new THREE.Mesh(coneGeo, coneMat);
-  // Rotate -90 deg on X and align +X/+Y disk arc so theta=PI/2 maps directly to +Z
+  // Rotate +90 deg on X so theta=PI/2 maps directly to +Z
   visionCone.rotation.x = Math.PI / 2;
   visionCone.position.y = 0.04;
   root.add(visionCone);
 
-  return { root, bodyGrp, wingL, wingR, tail, iceCube, visionCone, coneMat, scaleMat };
+  return { root, bodyGrp, wingL, wingR, tail, iceCube, stunRing, visionCone, coneMat, scaleMat };
 }
 
 export function attachGlbToGuard(guardVisual, url, height = 2.05) {
-  loadGlbCharacter(url, height)
+  loadGlbCharacter(url, height, null, true)
     .then((model) => {
-      // Remove procedural drake children while keeping iceCube and floor visionCone intact!
       while (guardVisual.bodyGrp.children.length > 0) {
         guardVisual.bodyGrp.remove(guardVisual.bodyGrp.children[0]);
       }
       guardVisual.bodyGrp.scale.setScalar(1);
       guardVisual.bodyGrp.add(model);
+      guardVisual.locoUniforms = model.userData.locoUniforms;
       guardVisual.hasGlbModel = true;
     })
     .catch(() => {});
@@ -409,18 +554,20 @@ export function buildDragonEggMesh(scale = 1) {
 
 export function buildEscapePortalMesh() {
   const grp = new THREE.Group();
+  const runeTex = createPortalRuneTexture();
 
   const floorDisc = new THREE.Mesh(
-    new THREE.CircleGeometry(1.75, 32),
+    new THREE.CircleGeometry(2.1, 32),
     new THREE.MeshBasicMaterial({
-      color: 0x10b981,
+      map: runeTex,
       transparent: true,
-      opacity: 0.38,
+      opacity: 0.92,
       side: THREE.DoubleSide,
+      depthWrite: false,
     })
   );
   floorDisc.rotation.x = -Math.PI / 2;
-  floorDisc.position.y = 0.035;
+  floorDisc.position.y = 0.04;
   grp.add(floorDisc);
 
   const outerRing = new THREE.Mesh(
@@ -437,123 +584,264 @@ export function buildEscapePortalMesh() {
 
   const floatRing = new THREE.Mesh(
     new THREE.TorusGeometry(1.15, 0.07, 8, 28),
-    new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.8 })
+    new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.85 })
   );
   floatRing.rotation.x = Math.PI / 2;
   floatRing.position.y = 1.1;
   grp.add(floatRing);
 
-  return { grp, outerRing, floatRing };
+  return { grp, outerRing, floatRing, floorDisc };
 }
 
 export function buildEnvironmentMesh(level) {
   const group = new THREE.Group();
   const size = level.arenaRadius * 2;
+  const th = level.theme;
 
-  // Floor Arena
-  const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(size, size, 12, 12),
+  // 1. Vibrant Gradient Sky Dome + Sun/Moon Glow Disc
+  const skyDome = createSkyDomeMesh(
+    th.skyTop || '#0284c7',
+    th.skyMid || '#38bdf8',
+    th.skyBot || '#bae6fd'
+  );
+  group.add(skyDome);
+
+  const sunOrb = new THREE.Mesh(
+    new THREE.SphereGeometry(5.5, 18, 18),
+    new THREE.MeshBasicMaterial({ color: th.sunColor || 0xfef08a, fog: false })
+  );
+  sunOrb.position.set(-28, 34, -46);
+  group.add(sunOrb);
+
+  // 2. Vast Surrounding Sanctuary Sea / Magma Lake + Cliff Platform Base
+  const seaMesh = new THREE.Mesh(
+    new THREE.CircleGeometry(90, 40),
     new THREE.MeshStandardMaterial({
-      color: level.theme.ground,
-      roughness: 0.78,
-      metalness: 0.1,
+      color: th.seaColor || 0x0369a1,
+      roughness: 0.25,
+      metalness: 0.35,
+    })
+  );
+  seaMesh.rotation.x = -Math.PI / 2;
+  seaMesh.position.y = -3.4;
+  group.add(seaMesh);
+
+  const cliffBase = new THREE.Mesh(
+    new THREE.BoxGeometry(size + 2.8, 3.6, size + 2.8),
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.88 })
+  );
+  cliffBase.position.y = -1.82;
+  group.add(cliffBase);
+
+  // 3. Textured Fortress Sanctuary Arena Deck
+  const groundTex = createGroundTexture(th.texKind || 'emerald');
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(size, size, 8, 8),
+    new THREE.MeshStandardMaterial({
+      map: groundTex,
+      roughness: 0.82,
+      metalness: 0.08,
     })
   );
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   group.add(floor);
 
-  // Subtle floor grid markings for tactical movement readability
-  const grid = new THREE.GridHelper(size, Math.round(size / 2), level.theme.rim, 0x334155);
-  grid.position.y = 0.015;
-  grid.material.opacity = 0.25;
-  grid.material.transparent = true;
-  group.add(grid);
+  // Glowing Ancient Walkway Path from Portal toward Nest Center
+  const pathLen = Math.max(8, level.arenaRadius * 1.45);
+  const walkway = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.8, pathLen),
+    new THREE.MeshStandardMaterial({
+      color: 0xfef3c7,
+      emissive: th.rim,
+      emissiveIntensity: 0.14,
+      roughness: 0.72,
+      transparent: true,
+      opacity: 0.55,
+    })
+  );
+  walkway.rotation.x = -Math.PI / 2;
+  walkway.position.set(0, 0.015, 2.2);
+  walkway.receiveShadow = true;
+  group.add(walkway);
 
-  // Border Arena Walls
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 0.6,
-    metalness: 0.3,
-  });
+  // 4. Ornate Border Battlement Walls & Corner Torch Towers
+  const wallTex = createStonePillarTexture(th.accent || '#34d399');
+  const wallMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.75 });
   const trimMat = new THREE.MeshStandardMaterial({
-    color: level.theme.rim,
-    emissive: level.theme.rim,
-    emissiveIntensity: 0.45,
+    color: th.rim,
+    emissive: th.rim,
+    emissiveIntensity: 0.55,
   });
 
   const half = level.arenaRadius;
   [
-    [0, -half - 0.3, size + 1.2, 0.6],
-    [0, half + 0.3, size + 1.2, 0.6],
-    [-half - 0.3, 0, 0.6, size + 1.2],
-    [half + 0.3, 0, 0.6, size + 1.2],
+    [0, -half - 0.45, size + 1.6, 0.8],
+    [0, half + 0.45, size + 1.6, 0.8],
+    [-half - 0.45, 0, 0.8, size + 1.6],
+    [half + 0.45, 0, 0.8, size + 1.6],
   ].forEach(([x, z, w, d]) => {
-    const wMesh = new THREE.Mesh(new THREE.BoxGeometry(w, 1.4, d), wallMat);
-    wMesh.position.set(x, 0.7, z);
+    const wMesh = new THREE.Mesh(new THREE.BoxGeometry(w, 1.35, d), wallMat);
+    wMesh.position.set(x, 0.67, z);
     wMesh.receiveShadow = true;
     group.add(wMesh);
 
-    const tMesh = new THREE.Mesh(new THREE.BoxGeometry(w, 0.16, d), trimMat);
-    tMesh.position.set(x, 1.44, z);
+    const tMesh = new THREE.Mesh(new THREE.BoxGeometry(w, 0.18, d), trimMat);
+    tMesh.position.set(x, 1.42, z);
     group.add(tMesh);
   });
 
-  // Stone Ruin Pillars (block guard sight lines!)
-  const pillarMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.72 });
+  const torchMeshes = [];
+  const flameMat = new THREE.MeshBasicMaterial({ color: th.sunColor || 0xfde047 });
+  [
+    [-half, -half], [half, -half], [-half, half], [half, half],
+    [-half, 0], [half, 0], [0, -half],
+  ].forEach(([tx, tz]) => {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.6, 3.2, 8), wallMat);
+    post.position.set(tx, 1.6, tz);
+    post.castShadow = true;
+    group.add(post);
+
+    const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.55, 0), flameMat);
+    crystal.position.set(tx, 3.55, tz);
+    group.add(crystal);
+    torchMeshes.push(crystal);
+  });
+
+  // 5. Distant Mountain Peaks Ring + Drifting Clouds + Outer Stylized Trees (Rich World Depth!)
+  const mtnMat = new THREE.MeshStandardMaterial({
+    color: th.texKind === 'frost' ? 0x38bdf8 : th.texKind === 'lava' ? 0x451a1a : 0x1e3a5f,
+    roughness: 0.92,
+  });
+  for (let i = 0; i < 16; i += 1) {
+    const a = (i / 16) * Math.PI * 2;
+    const dist = half + 18 + (i % 3) * 6;
+    const mh = 10 + (i % 4) * 5;
+    const mtn = new THREE.Mesh(new THREE.ConeGeometry(5.5 + (i % 3) * 2, mh, 6), mtnMat);
+    mtn.position.set(Math.cos(a) * dist, mh * 0.5 - 3.4, Math.sin(a) * dist);
+    group.add(mtn);
+  }
+
+  const cloudMeshes = [];
+  const cloudMat = new THREE.MeshBasicMaterial({
+    color: th.texKind === 'lava' ? 0xfca5a5 : 0xffffff,
+    transparent: true,
+    opacity: 0.72,
+    fog: false,
+  });
+  for (let i = 0; i < 10; i += 1) {
+    const cGrp = new THREE.Group();
+    const ang = (i / 10) * Math.PI * 2;
+    const rad = half + 14 + (i % 3) * 7;
+    cGrp.position.set(Math.cos(ang) * rad, 11 + (i % 3) * 3, Math.sin(ang) * rad);
+    for (let b = 0; b < 3; b += 1) {
+      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(2.1 - b * 0.35, 1), cloudMat);
+      puff.position.set((b - 1) * 1.8, (b % 2) * 0.5, 0);
+      puff.scale.set(1.4, 0.7, 1.0);
+      cGrp.add(puff);
+    }
+    group.add(cGrp);
+    cloudMeshes.push({ mesh: cGrp, angle: ang, rad, speed: 0.03 + (i % 3) * 0.01 });
+  }
+
+  // Stylized Trees bordering just outside fortress cliff corners
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.9 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: th.treeColor || 0x15803d, roughness: 0.75 });
+  for (let i = 0; i < 14; i += 1) {
+    const a = (i / 14) * Math.PI * 2 + 0.2;
+    const tx = Math.cos(a) * (half + 2.3);
+    const tz = Math.sin(a) * (half + 2.3);
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.34, 1.6, 6), trunkMat);
+    trunk.position.set(tx, -0.2, tz);
+    group.add(trunk);
+
+    const crown = new THREE.Mesh(new THREE.ConeGeometry(1.4, 3.0, 7), leafMat);
+    crown.position.set(tx, 1.65, tz);
+    crown.castShadow = true;
+    group.add(crown);
+  }
+
+  // 6. Textured Stone Ruin Pillars (with Flame Crystal Tops — block guard sight!)
+  const pillarMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.78 });
   level.pillars.forEach((p) => {
-    const col = new THREE.Mesh(new THREE.CylinderGeometry(p.r * 0.88, p.r, 2.7, 10), pillarMat);
-    col.position.set(p.x, 1.35, p.z);
+    const col = new THREE.Mesh(new THREE.CylinderGeometry(p.r * 0.86, p.r, 2.8, 10), pillarMat);
+    col.position.set(p.x, 1.4, p.z);
     col.castShadow = true;
     col.receiveShadow = true;
     group.add(col);
 
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(p.r * 0.94, p.r * 0.94, 0.22, 10), trimMat);
-    band.position.set(p.x, 1.85, p.z);
-    group.add(band);
+    const topCap = new THREE.Mesh(new THREE.CylinderGeometry(p.r * 1.04, p.r * 0.86, 0.35, 10), trimMat);
+    topCap.position.set(p.x, 2.9, p.z);
+    group.add(topCap);
+
+    const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), flameMat);
+    gem.position.set(p.x, 3.45, p.z);
+    group.add(gem);
+    torchMeshes.push(gem);
   });
 
-  // Stealth Bushes (Shadow Cover Zones)
-  const bushMat = new THREE.MeshStandardMaterial({
-    color: 0x047857,
-    emissive: 0x064e3b,
-    emissiveIntensity: 0.35,
-    transparent: true,
-    opacity: 0.78,
+  // 7. Dragon Egg Nest Pedestals underneath each Egg location
+  const nestRingMat = new THREE.MeshStandardMaterial({
+    color: 0x92400e,
+    emissive: 0x713f12,
+    emissiveIntensity: 0.25,
     roughness: 0.8,
+  });
+  level.eggs.forEach((e) => {
+    const nest = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.16, 8, 18), nestRingMat);
+    nest.rotation.x = Math.PI / 2;
+    nest.position.set(e.x, 0.1, e.z);
+    group.add(nest);
+  });
+
+  // 8. Lush Layered Stealth Foliage Bushes + Glowing Firefly Cover Ring
+  const bushMat = new THREE.MeshStandardMaterial({
+    color: 0x059669,
+    emissive: 0x047857,
+    emissiveIntensity: 0.32,
+    transparent: true,
+    opacity: 0.82,
+    roughness: 0.72,
   });
   level.bushes.forEach((b) => {
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(b.r * 0.82, b.r * 0.95, 24),
-      new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+      new THREE.RingGeometry(b.r * 0.84, b.r * 0.98, 28),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, side: THREE.DoubleSide, transparent: true, opacity: 0.65 })
     );
     ring.rotation.x = -Math.PI / 2;
-    ring.position.set(b.x, 0.03, b.z);
+    ring.position.set(b.x, 0.035, b.z);
     group.add(ring);
 
-    for (let i = 0; i < 4; i += 1) {
-      const a = (i * Math.PI) / 2;
+    for (let i = 0; i < 5; i += 1) {
+      const a = (i * Math.PI * 2) / 5;
       const orb = new THREE.Mesh(new THREE.DodecahedronGeometry(b.r * 0.44, 0), bushMat);
-      orb.position.set(b.x + Math.cos(a) * b.r * 0.32, 0.68, b.z + Math.sin(a) * b.r * 0.32);
+      orb.position.set(b.x + Math.cos(a) * b.r * 0.3, 0.65 + (i % 2) * 0.15, b.z + Math.sin(a) * b.r * 0.3);
       group.add(orb);
     }
   });
 
-  // Magma / Fire Traps
+  // 9. Pulsing Magma / Spike Trap Pits
   const hazardMeshes = [];
   level.hazards.forEach((h) => {
+    const outer = new THREE.Mesh(
+      new THREE.CylinderGeometry(h.r * 1.06, h.r * 1.12, 0.06, 20),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.8 })
+    );
+    outer.position.set(h.x, 0.03, h.z);
+    group.add(outer);
+
     const hMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(h.r, h.r * 1.05, 0.09, 20),
+      new THREE.CylinderGeometry(h.r * 0.92, h.r * 0.96, 0.09, 20),
       new THREE.MeshStandardMaterial({
-        color: 0xef4444,
-        emissive: 0xdc2626,
-        emissiveIntensity: 0.95,
+        color: 0xf97316,
+        emissive: 0xef4444,
+        emissiveIntensity: 1.15,
       })
     );
-    hMesh.position.set(h.x, 0.045, h.z);
+    hMesh.position.set(h.x, 0.05, h.z);
     group.add(hMesh);
     hazardMeshes.push(hMesh);
   });
 
-  return { group, hazardMeshes };
+  return { group, hazardMeshes, torchMeshes, cloudMeshes };
 }

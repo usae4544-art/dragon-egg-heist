@@ -8,6 +8,7 @@ import {
   LEVELS,
   SENTINEL_GLB_MODEL,
   STORAGE_SAVE_KEY,
+  STRIKE_SPEC,
 } from './game-config.js';
 import {
   applyDamageToPlayer,
@@ -16,8 +17,10 @@ import {
   computeStageStars,
   createDefaultSaveData,
   createMatchSession,
+  getObjectiveDirection,
   isPointInCircle,
   isPointInCover,
+  performMeleeStrike,
   stepGuardAi,
   tryActivateAbility,
   upgradeAbilityInSave,
@@ -50,8 +53,15 @@ class EggHeistApp {
     this.camOrbitPointerId = null;
     this.camLastX = 0;
     this.camYaw = 0;
-    this.camDist = 11.2;
-    this.camHeight = 9.4;
+    this.camDist = 11.4;
+    this.camHeight = 9.0;
+    this.shakeTimer = 0;
+    this.slashAnimTimer = 0;
+    this.runCycle = 0;
+    this.stepDustTimer = 0;
+    this.smoothSpeedRatio = 0;
+    this.velX = 0;
+    this.velZ = 0;
     this.keysDown = new Set();
 
     this.three = null;
@@ -127,6 +137,9 @@ class EggHeistApp {
     this.joyZoneEl = document.getElementById('joyZone');
     this.joyKnobEl = document.getElementById('joyKnob');
     this.abilityBtnsWrap = document.getElementById('abilitiesCluster');
+    this.btnStrike = document.getElementById('btnStrikeAttack');
+    this.strikeCdEl = document.getElementById('strikeCdText');
+    this.strikeSweepEl = document.getElementById('strikeSweep');
 
     this.modalUpgrades = document.getElementById('modalUpgrades');
     this.upgradesListEl = document.getElementById('upgradesList');
@@ -153,19 +166,21 @@ class EggHeistApp {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.16;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x091a38);
-    scene.fog = new THREE.FogExp2(0x091a38, 0.018);
+    scene.background = new THREE.Color(0x0ea5e9);
+    scene.fog = new THREE.FogExp2(0x38bdf8, 0.0075);
 
-    const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 120);
+    const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 160);
     camera.position.set(0, 12, 16);
 
-    const hemiLight = new THREE.HemisphereLight(0xfef9c3, 0x1e293b, 0.95);
+    const hemiLight = new THREE.HemisphereLight(0xfffbeb, 0x334155, 1.35);
     scene.add(hemiLight);
 
-    const dirLight = new THREE.DirectionalLight(0xfffbeb, 1.85);
-    dirLight.position.set(8, 18, 10);
+    const dirLight = new THREE.DirectionalLight(0xfff7ed, 2.05);
+    dirLight.position.set(12, 22, 14);
     dirLight.castShadow = true;
     dirLight.shadow.mapSize.set(1024, 1024);
     dirLight.shadow.camera.near = 2;
@@ -254,7 +269,7 @@ class EggHeistApp {
       this.loaderBanner.textContent = `⏳ Loading ${heroDef.name}...`;
       this.loaderBanner?.classList.remove('hidden');
       try {
-        const glbModel = await loadGlbCharacter(heroDef.modelUrl, 2.02);
+        const glbModel = await loadGlbCharacter(heroDef.modelUrl, 2.02, null, true);
         const root = new THREE.Group();
         const rig = new THREE.Group();
         rig.add(glbModel);
@@ -263,6 +278,7 @@ class EggHeistApp {
         mountVisual({
           id: heroId,
           isModelHero: true,
+          locoUniforms: glbModel.userData.locoUniforms,
           root,
           rig,
           setOpacity: (op) => {
@@ -306,14 +322,21 @@ class EggHeistApp {
     this.portalVisual.grp.position.set(level.portal.x, 0, level.portal.z);
     worldRoot.add(this.portalVisual.grp);
 
-    // Park 3D Modified Dark-Blue Anime Sedan Getaway Car next to Escape Portal!
-    loadGlbCharacter(ESCAPE_CAR_MODEL, null, 4.1)
+    // Park 3D Modified Dark-Blue Anime Sedan Getaway Car with Neon Underglow next to Portal!
+    loadGlbCharacter(ESCAPE_CAR_MODEL, null, 4.3, false)
       .then((carMesh) => {
         if (this._levelLoadSeq !== loadToken) return;
         const carWrap = new THREE.Group();
         carWrap.add(carMesh);
-        carWrap.position.set(level.portal.x + 3.4, 0.02, level.portal.z);
-        carWrap.rotation.y = -0.35;
+        const glowPad = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.4, 4.6),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.36, side: THREE.DoubleSide })
+        );
+        glowPad.rotation.x = -Math.PI / 2;
+        glowPad.position.y = 0.03;
+        carWrap.add(glowPad);
+        carWrap.position.set(level.portal.x + 3.6, 0.02, level.portal.z);
+        carWrap.rotation.y = -0.32;
         worldRoot.add(carWrap);
       })
       .catch(() => {});
@@ -486,6 +509,33 @@ class EggHeistApp {
         this.triggerAbility(btn.dataset.ab);
       });
     });
+
+    this.btnStrike?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.triggerStrike();
+    });
+  }
+
+  triggerStrike() {
+    if (!this.session || this.session.status !== 'PLAYING') return;
+    const res = performMeleeStrike(this.session, this.levelCfg);
+    if (!res.hit && res.reason) {
+      this.showHudToast(`⚔️ ${res.reason}!`);
+      return;
+    }
+    const p = this.session.player;
+    this.slashAnimTimer = 0.28;
+    soundFx.playSlash();
+    this.spawnShockwaveRing(p.x, p.z, STRIKE_SPEC.range, 0x38bdf8);
+    if (res.stunnedCount > 0) {
+      soundFx.playStun();
+      this.shakeTimer = 0.22;
+      this.spawnBurst(p.x, p.z, 0xfacc15, 18);
+      this.showHudToast(`💥 ${res.stunnedCount} Stunned! (+${res.coinsBonus} 🪙)`);
+    } else {
+      this.showHudToast('⚔️ Energy Slash!');
+    }
   }
 
   bindInputEvents() {
@@ -497,6 +547,7 @@ class EggHeistApp {
       if (k === '2' || k === ' ') this.triggerAbility('dash');
       if (k === '3' || k === 'e') this.triggerAbility('frost');
       if (k === '4' || k === 'r') this.triggerAbility('shield');
+      if (k === 'f' || k === 'k') this.triggerStrike();
     });
     window.addEventListener('keyup', (e) => {
       this.keysDown.delete(e.key.toLowerCase());
@@ -791,6 +842,9 @@ class EggHeistApp {
     for (const id of ABILITY_IDS) {
       if (s.cooldowns[id] > 0) s.cooldowns[id] = Math.max(0, s.cooldowns[id] - dt);
     }
+    if ((s.strikeCooldown || 0) > 0) s.strikeCooldown = Math.max(0, s.strikeCooldown - dt);
+    if (this.shakeTimer > 0) this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+    if (this.slashAnimTimer > 0) this.slashAnimTimer = Math.max(0, this.slashAnimTimer - dt);
 
     const p = s.player;
     if (p.invulnTimer > 0) p.invulnTimer = Math.max(0, p.invulnTimer - dt);
@@ -801,21 +855,41 @@ class EggHeistApp {
     const mv = this.getInputMoveVector();
     const dashMult = p.dashTimer > 0 ? p.dashBoost : 1;
     const carryPenalty = p.carryingEggIdx !== null ? 0.90 : 1.0;
-    const moveSpd = p.speed * dashMult * carryPenalty;
+    const maxSpd = p.speed * dashMult * carryPenalty;
 
-    if (mv.mag > 0.05) {
+    const targetVx = mv.mag > 0.05 ? mv.dx * maxSpd : 0;
+    const targetVz = mv.mag > 0.05 ? mv.dz * maxSpd : 0;
+    const accel = mv.mag > 0.05 ? 16 : 14;
+    this.velX += (targetVx - this.velX) * Math.min(1, dt * accel);
+    this.velZ += (targetVz - this.velZ) * Math.min(1, dt * accel);
+
+    const curSpeed = Math.hypot(this.velX, this.velZ);
+    this.smoothSpeedRatio = Math.min(1.5, curSpeed / Math.max(p.speed, 0.1));
+
+    if (curSpeed > 0.18) {
       const next = clampAndResolveObstacles(
-        { x: p.x + mv.dx * moveSpd * dt, z: p.z + mv.dz * moveSpd * dt },
+        { x: p.x + this.velX * dt, z: p.z + this.velZ * dt },
         0.55,
         lvl.arenaRadius,
         lvl.pillars
       );
       p.x = next.x;
       p.z = next.z;
-      p.angle = Math.atan2(mv.dx, mv.dz);
-      if (p.dashTimer > 0 && Math.random() < 0.55) {
-        this.spawnBurst(p.x, p.z, 0x38bdf8, 2);
+
+      const targetAngle = Math.atan2(this.velX, this.velZ);
+      let diff = targetAngle - p.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      p.angle += diff * Math.min(1, dt * 13);
+
+      this.runCycle += dt * (8.5 + curSpeed * 0.95);
+      this.stepDustTimer -= dt;
+      if (this.stepDustTimer <= 0) {
+        this.stepDustTimer = p.dashTimer > 0 ? 0.07 : 0.19;
+        this.spawnBurst(p.x, p.z, p.dashTimer > 0 ? 0x38bdf8 : 0xe2e8f0, p.dashTimer > 0 ? 3 : 2);
       }
+    } else {
+      this.smoothSpeedRatio = Math.max(0, this.smoothSpeedRatio - dt * 6);
     }
 
     p.inCover = isPointInCover(p.x, p.z, lvl.bushes);
@@ -911,6 +985,7 @@ class EggHeistApp {
       } else if (res.event === 'HIT') {
         const dmg = applyDamageToPlayer(s, 1);
         if (dmg.damaged) {
+          this.shakeTimer = 0.30;
           soundFx.playHit();
           this.spawnBurst(p.x, p.z, 0xef4444, 18);
           this.showHudToast(p.carryingEggIdx === null ? '💥 Guard Hit You!' : '💥 Hit!');
@@ -981,6 +1056,19 @@ class EggHeistApp {
       }
     }
 
+    if (this.btnStrike && this.strikeCdEl && this.strikeSweepEl) {
+      const scd = s.strikeCooldown || 0;
+      this.btnStrike.classList.toggle('disabled', scd > 0.05);
+      if (scd > 0.05) {
+        this.strikeCdEl.textContent = `${scd.toFixed(1)}s`;
+        this.strikeCdEl.classList.remove('hidden');
+        this.strikeSweepEl.style.height = `${Math.min(100, Math.round((scd / STRIKE_SPEC.cooldown) * 100))}%`;
+      } else {
+        this.strikeCdEl.classList.add('hidden');
+        this.strikeSweepEl.style.height = '0%';
+      }
+    }
+
     // Render Circular Stealth Radar Mini-Map
     const ctx = this.radarCtx;
     const w = this.radarCanvas.width;
@@ -1035,36 +1123,80 @@ class EggHeistApp {
     const s = this.session;
     if (!s) return;
 
-    // Portal animation
+    // Portal & Ambient World Animations (Clouds, Torches, Magma Traps)
     if (this.portalVisual) {
       this.portalVisual.outerRing.rotation.z = t * 1.4;
+      this.portalVisual.floorDisc.rotation.z = -t * 0.65;
       this.portalVisual.floatRing.position.y = 0.95 + Math.sin(t * 3.0) * 0.25;
       this.portalVisual.floatRing.rotation.z = -t * 2.1;
     }
+    if (this.envVisual) {
+      this.envVisual.torchMeshes?.forEach((c, idx) => {
+        c.rotation.y = t * 2.0 + idx;
+        c.position.y = 3.45 + Math.sin(t * 3.4 + idx) * 0.14;
+      });
+      this.envVisual.cloudMeshes?.forEach((cl) => {
+        cl.angle += cl.speed * dt;
+        cl.mesh.position.x = Math.cos(cl.angle) * cl.rad;
+        cl.mesh.position.z = Math.sin(cl.angle) * cl.rad;
+      });
+      this.envVisual.hazardMeshes?.forEach((hz, idx) => {
+        const glow = 0.85 + Math.sin(t * 4.5 + idx) * 0.35;
+        hz.material.emissiveIntensity = glow;
+      });
+    }
 
-    // Hero visual sync
+    // Hero visual sync + GPU Locomotion Shader Stride!
     if (this.heroVisual && this.heroAuras) {
       const p = s.player;
       this.heroVisual.root.position.set(p.x, 0, p.z);
       this.heroVisual.root.rotation.y = p.angle;
 
-      const isMoving = this.screen === 'playing' && (this.lastMoveMag || 0) > 0.08;
+      const moveAmt = this.screen === 'playing' ? Math.min(1.25, this.smoothSpeedRatio || 0) : 0;
+      const isMoving = moveAmt > 0.08;
       if (this.sophiaMixer) {
         this.sophiaMixer.update(dt);
-        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(t * 11)) * 0.14 : 0;
-        this.heroVisual.rig.rotation.x = isMoving ? 0.12 : 0;
+        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(this.runCycle)) * 0.12 : 0;
+        this.heroVisual.rig.rotation.x = moveAmt * 0.12;
       } else if (this.heroVisual.isModelHero) {
-        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(t * 12)) * 0.16 : Math.sin(t * 2.5) * 0.025;
-        this.heroVisual.rig.rotation.x = isMoving ? 0.14 : 0;
-        this.heroVisual.rig.rotation.z = isMoving ? Math.sin(t * 12) * 0.05 : 0;
+        if (this.heroVisual.locoUniforms) {
+          this.heroVisual.locoUniforms.uRunPhase.value = this.runCycle;
+          this.heroVisual.locoUniforms.uMoveAmt.value = moveAmt;
+          this.heroVisual.locoUniforms.uTime.value = t;
+        }
+        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(this.runCycle)) * 0.10 : 0;
+        this.heroVisual.rig.rotation.z = isMoving ? Math.sin(this.runCycle) * 0.04 * moveAmt : 0;
       } else if (this.heroVisual.parts) {
-        const stride = isMoving ? Math.sin(t * 13) * 0.55 : 0;
+        const stride = isMoving ? Math.sin(this.runCycle) * 0.62 * moveAmt : 0;
         const { legL, legR, armL, armR, scarf } = this.heroVisual.parts;
         legL.rotation.x = stride;
         legR.rotation.x = -stride;
-        armL.rotation.x = -stride * 0.8;
-        armR.rotation.x = stride * 0.8;
-        scarf.rotation.y = Math.sin(t * 6) * 0.22;
+        armL.rotation.x = -stride * 0.85;
+        armR.rotation.x = stride * 0.85;
+        scarf.rotation.y = Math.sin(t * 6) * 0.25;
+      }
+
+      // Objective Directional Compass Chevron around Hero's feet
+      const objDir = this.screen === 'playing' ? getObjectiveDirection(s, this.levelCfg) : null;
+      if (objDir) {
+        this.heroAuras.compassGrp.visible = true;
+        this.heroAuras.compassGrp.rotation.y = objDir.angle - p.angle;
+        this.heroAuras.arrowTip.material.color.setHex(
+          objDir.targetType === 'PORTAL' ? 0x34d399 : 0xfacc15
+        );
+      } else {
+        this.heroAuras.compassGrp.visible = false;
+      }
+
+      // Sword / Energy Slash Arc VFX
+      if (this.slashAnimTimer > 0) {
+        this.heroAuras.slashWave.visible = true;
+        const prog = 1 - this.slashAnimTimer / 0.28;
+        this.heroAuras.slashWave.scale.setScalar(0.55 + prog * 0.85);
+        this.heroAuras.slashWave.rotation.z = -Math.PI / 2 + prog * 1.4;
+        this.heroAuras.slashMat.opacity = (1 - prog) * 0.9;
+      } else {
+        this.heroAuras.slashWave.visible = false;
       }
 
       // Opacity & Aura states
@@ -1083,7 +1215,7 @@ class EggHeistApp {
       );
     }
 
-    // Guards visual sync
+    // Guards visual sync + GPU Stride Shader + Stun Stars Halo
     this.guardVisuals.forEach((vis, i) => {
       const g = s.guards[i];
       if (!g) return;
@@ -1091,12 +1223,21 @@ class EggHeistApp {
       vis.root.rotation.y = g.angle;
 
       const frozen = g.frozenTimer > 0;
+      const stunned = (g.stunTimer || 0) > 0;
       vis.iceCube.visible = frozen;
-      vis.visionCone.visible = !frozen;
-      if (!frozen) {
+      if (vis.stunRing) {
+        vis.stunRing.visible = stunned && !frozen;
+        if (stunned) vis.stunRing.rotation.y = t * 5.2;
+      }
+      vis.visionCone.visible = !frozen && !stunned;
+      if (!frozen && !stunned) {
         if (vis.hasGlbModel) {
-          vis.bodyGrp.position.y = Math.abs(Math.sin(t * 7 + i)) * 0.08;
-          vis.bodyGrp.rotation.z = Math.sin(t * 7 + i) * 0.04;
+          if (vis.locoUniforms) {
+            vis.locoUniforms.uRunPhase.value = t * (g.alertState === 'CHASE' ? 11 : 7) + i;
+            vis.locoUniforms.uMoveAmt.value = g.alertState === 'CHASE' ? 1.05 : 0.72;
+            vis.locoUniforms.uTime.value = t;
+          }
+          vis.bodyGrp.position.y = Math.abs(Math.sin(t * 7 + i)) * 0.05;
         } else {
           const flap = Math.sin(t * 7 + i) * 0.24;
           vis.wingL.rotation.z = 1.1 + flap;
@@ -1107,7 +1248,7 @@ class EggHeistApp {
         vis.coneMat.color.setHex(
           g.alertState === 'CHASE' ? 0xef4444 : g.alertState === 'SUSPICIOUS' ? 0xfacc15 : 0xf97316
         );
-        vis.coneMat.opacity = g.alertState === 'CHASE' ? 0.36 : 0.22;
+        vis.coneMat.opacity = g.alertState === 'CHASE' ? 0.38 : 0.24;
       }
     });
 
@@ -1163,20 +1304,28 @@ class EggHeistApp {
       }
     }
 
-    // Camera follow vs Lobby slow cinematic orbit
+    // Camera follow (+ shake) vs Hero Turntable Showcase in Lobby!
     const cam = this.three.camera;
     if (this.screen === 'playing') {
       const p = s.player;
-      const desiredX = p.x + Math.sin(this.camYaw) * this.camDist;
+      const shakeX = this.shakeTimer > 0 ? (Math.random() - 0.5) * 0.45 : 0;
+      const shakeY = this.shakeTimer > 0 ? (Math.random() - 0.5) * 0.35 : 0;
+      const desiredX = p.x + Math.sin(this.camYaw) * this.camDist + shakeX;
       const desiredZ = p.z + Math.cos(this.camYaw) * this.camDist;
-      cam.position.x += (desiredX - cam.position.x) * Math.min(1, dt * 6.5);
-      cam.position.y += (this.camHeight - cam.position.y) * Math.min(1, dt * 6.5);
-      cam.position.z += (desiredZ - cam.position.z) * Math.min(1, dt * 6.5);
-      cam.lookAt(p.x, 0.8, p.z - 0.6);
+      cam.position.x += (desiredX - cam.position.x) * Math.min(1, dt * 7.2);
+      cam.position.y += (this.camHeight + shakeY - cam.position.y) * Math.min(1, dt * 7.2);
+      cam.position.z += (desiredZ - cam.position.z) * Math.min(1, dt * 7.2);
+      cam.lookAt(p.x, 0.9, p.z - 0.5);
     } else {
-      const angle = t * 0.22;
-      cam.position.set(Math.sin(angle) * 16, 12.5, Math.cos(angle) * 16);
-      cam.lookAt(0, 0.5, -2.5);
+      // Frame the selected Hero & Escape Sedan cleanly in center sky-stage behind docked Lobby!
+      const p = s.player;
+      const angle = t * 0.45;
+      cam.position.set(p.x + Math.sin(angle) * 4.9, 2.55, p.z + Math.cos(angle) * 4.9);
+      cam.lookAt(p.x + 0.4, 1.05, p.z - 0.3);
+      if (this.heroVisual?.isModelHero && this.heroVisual.locoUniforms) {
+        this.heroVisual.locoUniforms.uTime.value = t;
+        this.heroVisual.locoUniforms.uMoveAmt.value = 0;
+      }
     }
   }
 
