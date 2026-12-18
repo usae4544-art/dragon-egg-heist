@@ -3,7 +3,7 @@ import { ABILITIES, ABILITY_IDS } from './game-config.js';
 export function createDefaultSaveData() {
   return {
     coins: 120,
-    selectedHero: 'raider',
+    selectedHero: 'mask_blue',
     unlockedStage: 1,
     stars: {},
     abilityLevels: {
@@ -176,6 +176,8 @@ export function createMatchSession(level, saveData, heroDef) {
       return {
         id: idx,
         kind: g.kind,
+        useSentinelGlb: Boolean(g.useSentinelGlb),
+        useDemonBoss: Boolean(g.useDemonBoss),
         x: start.x,
         z: start.z,
         angle,

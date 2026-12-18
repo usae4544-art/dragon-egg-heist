@@ -1,7 +1,63 @@
 import * as THREE from '../vendor/three/build/three.module.js';
 import { FBXLoader } from '../vendor/three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from '../vendor/three/examples/jsm/loaders/GLTFLoader.js';
 
 let cachedSophiaPromise = null;
+const cachedGlbPromises = new Map();
+
+export function loadGlbCharacter(url, targetHeight = 1.95, targetLength = null) {
+  const key = `${url}|${targetHeight}|${targetLength || ''}`;
+  if (!cachedGlbPromises.has(key)) {
+    const loader = new GLTFLoader();
+    const prom = new Promise((resolve, reject) => {
+      loader.load(
+        url,
+        (gltf) => {
+          const model = gltf.scene;
+          const box = new THREE.Box3().setFromObject(model);
+          const size = box.getSize(new THREE.Vector3());
+          const scale = targetLength
+            ? targetLength / Math.max(size.x, size.z, 0.01)
+            : targetHeight / Math.max(size.y, 0.01);
+          model.scale.setScalar(scale);
+
+          const scaledBox = new THREE.Box3().setFromObject(model);
+          const center = scaledBox.getCenter(new THREE.Vector3());
+          model.position.set(-center.x, -scaledBox.min.y, -center.z);
+          resolve(model);
+        },
+        undefined,
+        (err) => {
+          cachedGlbPromises.delete(key);
+          reject(err);
+        }
+      );
+    });
+    cachedGlbPromises.set(key, prom);
+  }
+
+  return cachedGlbPromises.get(key).then((template) => {
+    const cloned = template.clone(true);
+    cloned.traverse((child) => {
+      if (child.isMesh) {
+        child.castShadow = true;
+        child.receiveShadow = true;
+        if (child.material) {
+          const mats = Array.isArray(child.material)
+            ? child.material.map((m) => m.clone())
+            : child.material.clone();
+          const list = Array.isArray(mats) ? mats : [mats];
+          list.forEach((m) => {
+            m.transparent = true;
+            m.opacity = 1;
+          });
+          child.material = mats;
+        }
+      }
+    });
+    return cloned;
+  });
+}
 
 export function preloadSophiaCharacter(onProgress) {
   if (cachedSophiaPromise) return cachedSophiaPromise;
@@ -306,6 +362,20 @@ export function buildDragonGuard(guardCfg) {
   root.add(visionCone);
 
   return { root, bodyGrp, wingL, wingR, tail, iceCube, visionCone, coneMat, scaleMat };
+}
+
+export function attachGlbToGuard(guardVisual, url, height = 2.05) {
+  loadGlbCharacter(url, height)
+    .then((model) => {
+      // Remove procedural drake children while keeping iceCube and floor visionCone intact!
+      while (guardVisual.bodyGrp.children.length > 0) {
+        guardVisual.bodyGrp.remove(guardVisual.bodyGrp.children[0]);
+      }
+      guardVisual.bodyGrp.scale.setScalar(1);
+      guardVisual.bodyGrp.add(model);
+      guardVisual.hasGlbModel = true;
+    })
+    .catch(() => {});
 }
 
 export function buildDragonEggMesh(scale = 1) {

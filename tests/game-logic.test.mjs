@@ -1,6 +1,15 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ABILITIES, HEROES, LEVELS } from '../public/js/game-config.js';
+import {
+  ABILITIES,
+  DEMON_BOSS_GLB_MODEL,
+  ESCAPE_CAR_MODEL,
+  HEROES,
+  LEVELS,
+  SENTINEL_GLB_MODEL,
+} from '../public/js/game-config.js';
 import {
   applyDamageToPlayer,
   clampAndResolveObstacles,
@@ -17,7 +26,18 @@ import {
 
 test('all 5 levels have valid target eggs, non-overlapping portals, and guards', () => {
   assert.equal(LEVELS.length, 5);
-  assert.equal(HEROES.length, 3);
+  assert.equal(HEROES.length, 12);
+  for (const h of HEROES) {
+    const asset = h.modelUrl || h.fbxUrl;
+    if (asset) {
+      const full = path.resolve('public', asset);
+      assert.ok(fs.existsSync(full), `Missing hero 3D model file: ${full}`);
+    }
+  }
+  for (const extra of [ESCAPE_CAR_MODEL, SENTINEL_GLB_MODEL, DEMON_BOSS_GLB_MODEL]) {
+    const full = path.resolve('public', extra);
+    assert.ok(fs.existsSync(full), `Missing shared 3D GLB file: ${full}`);
+  }
   for (const lvl of LEVELS) {
     assert.ok(lvl.eggs.length >= lvl.targetEggs, `Stage ${lvl.id} has enough eggs`);
     assert.ok(lvl.guards.length >= 2, `Stage ${lvl.id} has guards`);

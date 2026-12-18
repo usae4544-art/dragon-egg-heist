@@ -2,8 +2,11 @@ import * as THREE from '../vendor/three/build/three.module.js';
 import {
   ABILITIES,
   ABILITY_IDS,
+  DEMON_BOSS_GLB_MODEL,
+  ESCAPE_CAR_MODEL,
   HEROES,
   LEVELS,
+  SENTINEL_GLB_MODEL,
   STORAGE_SAVE_KEY,
 } from './game-config.js';
 import {
@@ -20,12 +23,14 @@ import {
   upgradeAbilityInSave,
 } from './game-logic.js';
 import {
+  attachGlbToGuard,
   attachHeroAuras,
   buildDragonEggMesh,
   buildDragonGuard,
   buildEnvironmentMesh,
   buildEscapePortalMesh,
   buildProceduralHero,
+  loadGlbCharacter,
   preloadSophiaCharacter,
 } from './models-3d.js';
 import { soundFx } from './sound.js';
@@ -189,60 +194,101 @@ class EggHeistApp {
 
   async spawnHeroVisual(heroId) {
     const { worldRoot } = this.three;
-    if (this.heroVisual?.root) {
-      worldRoot.remove(this.heroVisual.root);
-    }
-    if (this.sophiaMixer) {
-      this.sophiaMixer.stopAllAction();
-      this.sophiaMixer = null;
-    }
+    const spawnToken = ++this._heroSpawnSeq || (this._heroSpawnSeq = 1);
+    const heroDef = HEROES.find((h) => h.id === heroId) || HEROES[0];
 
-    if (heroId === 'sophia') {
+    const mountVisual = (visualObj) => {
+      if (this._heroSpawnSeq !== spawnToken) return;
+      if (this.heroVisual?.root) worldRoot.remove(this.heroVisual.root);
+      if (this.sophiaMixer) {
+        this.sophiaMixer.stopAllAction();
+        this.sophiaMixer = null;
+      }
+      const auras = attachHeroAuras(visualObj.root);
+      worldRoot.add(visualObj.root);
+      this.heroVisual = visualObj;
+      this.heroAuras = auras;
+    };
+
+    // Instant placeholder so gameplay starts with 0ms frame drop
+    const fallback = buildProceduralHero(heroId === 'blonde_dress' ? 'knight' : 'raider');
+    mountVisual({ id: heroId, ...fallback });
+
+    if (heroDef.fbxUrl) {
+      this.loaderBanner.textContent = `⏳ Loading ${heroDef.name}...`;
       this.loaderBanner?.classList.remove('hidden');
       try {
         const fbx = await preloadSophiaCharacter();
         const root = new THREE.Group();
         const cloneWrap = new THREE.Group();
-        // Use primary parsed FBX instance cleanly for full animation support
         cloneWrap.add(fbx);
         root.add(cloneWrap);
 
+        mountVisual({
+          id: heroId,
+          isModelHero: true,
+          root,
+          rig: cloneWrap,
+          setOpacity: (op) => {
+            fbx.traverse((c) => {
+              if (c.isMesh && c.material) {
+                c.material.opacity = op;
+                c.material.needsUpdate = true;
+              }
+            });
+          },
+        });
         if (fbx.animations && fbx.animations.length > 0) {
           this.sophiaMixer = new THREE.AnimationMixer(fbx);
           this.sophiaMixer.clipAction(fbx.animations[0]).play();
         }
-
-        const setOpacity = (op) => {
-          fbx.traverse((c) => {
-            if (c.isMesh && c.material) {
-              c.material.opacity = op;
-              c.material.needsUpdate = true;
-            }
-          });
-        };
-
-        const auras = attachHeroAuras(root);
-        worldRoot.add(root);
-        this.heroVisual = { id: 'sophia', root, rig: cloneWrap, setOpacity };
-        this.heroAuras = auras;
-        this.loaderBanner?.classList.add('hidden');
-        return;
       } catch (err) {
-        console.warn('Sophia load failed, falling back to Raider:', err);
+        console.warn('Sophia load error:', err);
+      } finally {
+        this.loaderBanner?.classList.add('hidden');
+      }
+      return;
+    }
+
+    if (heroDef.modelUrl) {
+      this.loaderBanner.textContent = `⏳ Loading ${heroDef.name}...`;
+      this.loaderBanner?.classList.remove('hidden');
+      try {
+        const glbModel = await loadGlbCharacter(heroDef.modelUrl, 2.02);
+        const root = new THREE.Group();
+        const rig = new THREE.Group();
+        rig.add(glbModel);
+        root.add(rig);
+
+        mountVisual({
+          id: heroId,
+          isModelHero: true,
+          root,
+          rig,
+          setOpacity: (op) => {
+            glbModel.traverse((c) => {
+              if (c.isMesh && c.material) {
+                const mats = Array.isArray(c.material) ? c.material : [c.material];
+                mats.forEach((m) => {
+                  m.opacity = op;
+                  m.needsUpdate = true;
+                });
+              }
+            });
+          },
+        });
+      } catch (err) {
+        console.warn('Hero GLB load error:', err);
+      } finally {
         this.loaderBanner?.classList.add('hidden');
       }
     }
-
-    const proc = buildProceduralHero(heroId);
-    const auras = attachHeroAuras(proc.root);
-    worldRoot.add(proc.root);
-    this.heroVisual = { id: heroId, ...proc };
-    this.heroAuras = auras;
   }
 
   loadLevelVisuals(stageId, demoPreview = false) {
     const level = LEVELS.find((l) => l.id === stageId) || LEVELS[0];
     this.levelCfg = level;
+    const loadToken = ++this._levelLoadSeq || (this._levelLoadSeq = 1);
 
     const { scene, worldRoot } = this.three;
     scene.background.setHex(level.theme.sky);
@@ -260,6 +306,18 @@ class EggHeistApp {
     this.portalVisual.grp.position.set(level.portal.x, 0, level.portal.z);
     worldRoot.add(this.portalVisual.grp);
 
+    // Park 3D Modified Dark-Blue Anime Sedan Getaway Car next to Escape Portal!
+    loadGlbCharacter(ESCAPE_CAR_MODEL, null, 4.1)
+      .then((carMesh) => {
+        if (this._levelLoadSeq !== loadToken) return;
+        const carWrap = new THREE.Group();
+        carWrap.add(carMesh);
+        carWrap.position.set(level.portal.x + 3.4, 0.02, level.portal.z);
+        carWrap.rotation.y = -0.35;
+        worldRoot.add(carWrap);
+      })
+      .catch(() => {});
+
     const heroDef = HEROES.find((h) => h.id === this.saveData.selectedHero) || HEROES[0];
     this.session = createMatchSession(level, this.saveData, heroDef);
     if (demoPreview) {
@@ -268,12 +326,17 @@ class EggHeistApp {
 
     this.spawnHeroVisual(heroDef.id);
 
-    // Guards
+    // Guards (includes Cyber Mask Sentinels & Horned Demon Mask Bosses)
     this.guardVisuals = this.session.guards.map((g) => {
       const vis = buildDragonGuard(g);
       vis.root.position.set(g.x, 0, g.z);
       vis.root.rotation.y = g.angle;
       worldRoot.add(vis.root);
+      if (g.useDemonBoss) {
+        attachGlbToGuard(vis, DEMON_BOSS_GLB_MODEL, 2.45);
+      } else if (g.useSentinelGlb) {
+        attachGlbToGuard(vis, SENTINEL_GLB_MODEL, 2.0);
+      }
       return vis;
     });
 
@@ -988,7 +1051,12 @@ class EggHeistApp {
       const isMoving = this.screen === 'playing' && (this.lastMoveMag || 0) > 0.08;
       if (this.sophiaMixer) {
         this.sophiaMixer.update(dt);
-        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(t * 11)) * 0.12 : 0;
+        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(t * 11)) * 0.14 : 0;
+        this.heroVisual.rig.rotation.x = isMoving ? 0.12 : 0;
+      } else if (this.heroVisual.isModelHero) {
+        this.heroVisual.rig.position.y = isMoving ? Math.abs(Math.sin(t * 12)) * 0.16 : Math.sin(t * 2.5) * 0.025;
+        this.heroVisual.rig.rotation.x = isMoving ? 0.14 : 0;
+        this.heroVisual.rig.rotation.z = isMoving ? Math.sin(t * 12) * 0.05 : 0;
       } else if (this.heroVisual.parts) {
         const stride = isMoving ? Math.sin(t * 13) * 0.55 : 0;
         const { legL, legR, armL, armR, scarf } = this.heroVisual.parts;
@@ -1026,10 +1094,15 @@ class EggHeistApp {
       vis.iceCube.visible = frozen;
       vis.visionCone.visible = !frozen;
       if (!frozen) {
-        const flap = Math.sin(t * 7 + i) * 0.24;
-        vis.wingL.rotation.z = 1.1 + flap;
-        vis.wingR.rotation.z = -1.1 - flap;
-        vis.tail.rotation.y = Math.sin(t * 5 + i) * 0.3;
+        if (vis.hasGlbModel) {
+          vis.bodyGrp.position.y = Math.abs(Math.sin(t * 7 + i)) * 0.08;
+          vis.bodyGrp.rotation.z = Math.sin(t * 7 + i) * 0.04;
+        } else {
+          const flap = Math.sin(t * 7 + i) * 0.24;
+          vis.wingL.rotation.z = 1.1 + flap;
+          vis.wingR.rotation.z = -1.1 - flap;
+          vis.tail.rotation.y = Math.sin(t * 5 + i) * 0.3;
+        }
 
         vis.coneMat.color.setHex(
           g.alertState === 'CHASE' ? 0xef4444 : g.alertState === 'SUSPICIOUS' ? 0xfacc15 : 0xf97316
