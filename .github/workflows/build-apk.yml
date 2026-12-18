@@ -1,0 +1,95 @@
+name: Build & Release Egg Heist 3D APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bundle offline WebGL assets into Android APK
+        run: |
+          mkdir -p android-app/app/src/main/assets/www
+          cp -r public/* android-app/app/src/main/assets/www/
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Cache signing keystore
+        id: cache-keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/eggheist-release.jks
+          key: eggheist-signing-key-v1
+
+      - name: Prepare signing keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/eggheist-release.jks" ]; then
+            keytool -genkey -v \
+              -keystore "$HOME/.android/eggheist-release.jks" \
+              -storepass "eggheist2026" \
+              -alias "eggheist" \
+              -keypass "eggheist2026" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Egg Heist 3D, O=EggHeistStudio, C=IN"
+          fi
+
+      - name: Run Kotlin unit tests & build Release APK
+        working-directory: android-app
+        run: |
+          gradle testReleaseUnitTest assembleRelease \
+            -Pandroid.injected.signing.store.file="$HOME/.android/eggheist-release.jks" \
+            -Pandroid.injected.signing.store.password="eggheist2026" \
+            -Pandroid.injected.signing.key.alias="eggheist" \
+            -Pandroid.injected.signing.key.password="eggheist2026" \
+            --stacktrace
+
+      - name: Prepare APK filename & version tag
+        id: meta
+        run: |
+          VER=$(grep -oE 'versionName = "[^"]+"' android-app/app/build.gradle.kts | cut -d'"' -f2)
+          TAG="v${VER}"
+          APK_SRC="android-app/app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="Egg-Heist-3D-${TAG}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk=${APK_OUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk }}
+          path: ${{ steps.meta.outputs.apk }}
+
+      - name: Publish GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          APK="${{ steps.meta.outputs.apk }}"
+          NOTES="Egg Heist 3D: Dragon Nest ${TAG} — Stealth Egg Steal 3D Game with Shadow Cloak, Phantom Dash, Frost Nova & Aegis Shield Abilities, Sophia 3D Hero + 5 Dragon Lair Stages!"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --title "Egg Heist 3D ${TAG}" \
+              --notes "$NOTES"
+          fi

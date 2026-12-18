@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.EggHeist" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">#060e24</item>
+        <item name="android:navigationBarColor">#060e24</item>
+        <item name="android:windowBackground">#060e24</item>
+    </style>
+</resources>
